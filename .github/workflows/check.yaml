@@ -39,7 +39,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo test --locked --features wasmtime-db --test wasi_http_db_p3
+          cargo test --locked --features wasmtime-db --lib --test wasi_http_db_p3
       - name: Run WASI 0.3.1 command and 0.2.12 HTTP proxy Components with Wasmtime 49.0.0
         if: matrix.os == 'ubuntu-latest'
         run: |
