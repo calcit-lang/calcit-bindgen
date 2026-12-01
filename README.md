@@ -78,6 +78,8 @@ calcit project/calcit.cirru ffi export --boundary component --format json \
   > component-interface.json
 ```
 
+使用外部 WIT 包装 core module 时，先执行 `calcit-bindgen validate component-interface.cirru --wit path/to/world`，传入含一个 world 的 WIT 文件或目录。该检查逐项对照 IR 声明的导入、导出、参数和返回值，包括间接结果中的 record 字段及 variant 分支顺序。参数名可以不同。检查成功后使用同一份 WIT 进行封装；完整组件仍需在目标宿主实例化。
+
 Component generation 当前严格接受 monomorphic Bool/Buffer/Number/String、递归同质 `List<T>`、闭合单态 `Option<T>` / `Result<T,E>`、单态 Struct record、闭合单态 Enum variant 与 Unit 结果，并产生规范化
 `interface.json`、`wit/interface.wit`、`component/component.wasm` 与 ownership manifest。
 当 contract 包含精确的 `calcit:wasi-http/client.request` 闭合接口时，还会生成
