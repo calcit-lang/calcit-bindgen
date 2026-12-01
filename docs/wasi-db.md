@@ -56,3 +56,5 @@ let mut runner = HttpDbServiceRunner::new(&component_bytes, db, Some(8 * 1024 * 
 - 查询行数上限默认 `1024`、`rows-json` 字节上限默认 `60 KiB`（匹配 Calcit `try-parse-json` 64 KiB 输入上限），超出上限直接返回 `DbError::InvalidQuery`。
 - `HttpDbServiceRunner` 为每个 guest 线性内存设置硬上限（默认 `8 MiB`）。响应中的峰值是观察到的最大单个线性内存大小，同时单独报告本次回滚的事务数。
 - 宿主按组件导出选择 P2 incoming-handler 或 P3 handler。P3 服务可通过相同的 `handle_request` 入口使用已授权的 SQL/KV，宿主收集响应时仍限制正文大小。P3 同时提供标准系统时钟和安全随机数，服务可以生成事件键并把 Unix 时间写入获准的 KV 前缀；请求出站网络权限由后续工作处理。生成的 http-service WIT 仍为 P2。
+
+Preview 3 服务可通过 `HttpDbServiceRunner::new_with_upstream` 接收部署指定的 HTTP(S) 来源。宿主向 guest 提供 `CALCIT_HTTP_UPSTREAM`，并在打开连接前核对请求的协议、主机和端口。普通 `new` 入口下，Preview 3 的出站请求返回 `http-request-denied`。KV 与 SQL 授权继续由 DbConfig 单独设置。
