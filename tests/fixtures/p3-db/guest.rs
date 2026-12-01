@@ -32,6 +32,7 @@ impl wasip3::exports::http::handler::Guest for Probe {
                 open_uncommitted_write();
                 (200, vec![])
             }
+            "/ack" | "/ack-wait" => (200, vec![1, 2, 3]),
             "/large" => (200, vec![0; 65 * 1024]),
             "/wait" => {
                 open_uncommitted_write();
@@ -48,11 +49,24 @@ impl wasip3::exports::http::handler::Guest for Probe {
         let (mut writer, reader) = wit_stream::new();
         let (sent, trailers) = wit_future::new(|| Ok(None));
         drop(sent);
-        let (response, _) = Response::new(Fields::new(), Some(reader), trailers);
+        let (response, transmission) = Response::new(Fields::new(), Some(reader), trailers);
         response.set_status_code(status).unwrap();
         wasip3::wit_bindgen::spawn_local(async move {
             let _ = writer.write_all(data).await;
         });
+        if matches!(path.as_str(), "/ack" | "/large" | "/ack-wait") {
+            wasip3::wit_bindgen::spawn_local(async move {
+                if transmission.await.is_ok() {
+                    if path == "/ack-wait" {
+                        open_uncommitted_write();
+                        let (_keep_open, pending) = wit_future::new(|| Ok(None));
+                        let _: Result<Option<Fields>, ErrorCode> = pending.await;
+                    } else {
+                        sql::exec("INSERT INTO acknowledged VALUES (1)", &[]).unwrap();
+                    }
+                }
+            });
+        }
         Ok(response)
     }
 }

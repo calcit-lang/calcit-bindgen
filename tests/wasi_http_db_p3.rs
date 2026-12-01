@@ -73,6 +73,9 @@ async fn p3_service_preserves_db_state_permissions_and_turn_cleanup() {
     connection
         .execute("CREATE TABLE pending (id INTEGER)", [])
         .unwrap();
+    connection
+        .execute("CREATE TABLE acknowledged (id INTEGER)", [])
+        .unwrap();
     let state = || {
         WasmtimeDbState::new(
             DbConfig::default()
@@ -101,6 +104,19 @@ async fn p3_service_preserves_db_state_permissions_and_turn_cleanup() {
                 (status, body, leaks)
             );
         }
+        let ack = runner
+            .handle_request(http::Method::GET, "/ack", vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(ack.body, [1, 2, 3]);
+        let acknowledgements = || {
+            connection
+                .query_row("SELECT COUNT(*) FROM acknowledged", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(acknowledgements(), 1);
         for (path, headers, authority) in [
             ("/authority", vec![], "localhost"),
             (
@@ -137,22 +153,25 @@ async fn p3_service_preserves_db_state_permissions_and_turn_cleanup() {
             .await
             .unwrap_err();
         assert!(err.contains("exceeded limit"), "{err}");
+        assert_eq!(acknowledgements(), 1);
 
-        let mut cancelled = HttpDbServiceRunner::new(&bytes, state(), None)
-            .await
-            .unwrap();
-        let turn = cancelled.handle_request(http::Method::GET, "/wait", vec![], vec![]);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), turn)
+        for path in ["/wait", "/ack-wait"] {
+            let mut cancelled = HttpDbServiceRunner::new(&bytes, state(), None)
                 .await
-                .is_err()
-        );
-        let err = cancelled
-            .handle_request(http::Method::GET, "/read", vec![], vec![])
-            .await
-            .unwrap_err();
-        assert!(err.contains("cancelled"), "{err}");
-        assert_eq!(cancelled.rollback_open_transactions().unwrap(), 0);
+                .unwrap();
+            let turn = cancelled.handle_request(http::Method::GET, path, vec![], vec![]);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), turn)
+                    .await
+                    .is_err()
+            );
+            let err = cancelled
+                .handle_request(http::Method::GET, "/read", vec![], vec![])
+                .await
+                .unwrap_err();
+            assert!(err.contains("cancelled"), "{err}");
+            assert_eq!(cancelled.rollback_open_transactions().unwrap(), 0);
+        }
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM pending", [], |row| row.get(0))
             .unwrap();

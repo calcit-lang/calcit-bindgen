@@ -1845,7 +1845,7 @@ impl HttpDbServiceRunner {
                 let limit = self.max_response_body_bytes;
                 self.store
                     .run_concurrent(async |cx| {
-                        let (response, ()) = tokio::try_join!(
+                        let result = tokio::try_join!(
                             async {
                                 let res = service
                                     .handle(cx, req)
@@ -1859,20 +1859,32 @@ impl HttpDbServiceRunner {
                                             ),
                                         )
                                     })?;
+                                use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
+                                let (completed, receipt) = tokio::sync::oneshot::channel();
+                                let transmission = async move {
+                                    match receipt.await {
+                                        Ok(true) => Ok(()),
+                                        _ => Err(ErrorCode::InternalError(None).into()),
+                                    }
+                                };
                                 let response =
-                                    cx.with(|s| res.into_http(s, async { Ok(()) })).map_err(
-                                        |err| (true, format!("convert guest response: {err}")),
-                                    )?;
-                                drain_hyper_response(response, limit)
-                                    .await
-                                    .map_err(|err| (true, err))
+                                    cx.with(|s| res.into_http(s, transmission)).map_err(|err| {
+                                        (true, format!("convert guest response: {err}"))
+                                    })?;
+                                let result = drain_hyper_response(response, limit).await;
+                                let _ = completed.send(result.is_ok());
+                                result.map_err(|err| (true, err))
                             },
                             async {
                                 io.await
                                     .map_err(|err| (true, format!("consume request body: {err:?}")))
                             }
-                        )?;
-                        Ok(response)
+                        );
+                        // A reusable store must finish guest continuations before transaction cleanup.
+                        if !matches!(result, Err((true, _))) {
+                            std::future::poll_fn(|ctx| cx.poll_no_interesting_tasks(ctx)).await;
+                        }
+                        result.map(|(response, ())| response)
                     })
                     .await
                     .map_err(|err| (true, format!("drive HTTP service: {err:#}")))
