@@ -1593,9 +1593,66 @@ impl ResourceLimiter for PeakMemoryLimiter {
     }
 }
 
+/// One deployment-owned HTTP(S) origin. Check it before handing a request to the network.
+#[derive(Default)]
+struct FixedUpstream(Option<http::Uri>);
+
+impl FixedUpstream {
+    fn parse(origin: Option<&str>) -> Result<Self, String> {
+        let Some(origin) = origin else {
+            return Ok(Self(None));
+        };
+        let uri: http::Uri = origin.parse().map_err(|_| "invalid upstream origin")?;
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri
+                .authority()
+                .is_none_or(|a| a.host().is_empty() || a.as_str().contains('@'))
+            || uri.path_and_query().is_some_and(|p| p.as_str() != "/")
+        {
+            return Err(
+                "upstream must be an HTTP(S) origin without credentials, path or query".into(),
+            );
+        }
+        Ok(Self(Some(uri)))
+    }
+
+    fn permits(&self, uri: &http::Uri) -> bool {
+        self.0.as_ref().is_some_and(|allowed| {
+            allowed.scheme() == uri.scheme() && allowed.authority() == uri.authority()
+        })
+    }
+}
+
+type HttpIo = Box<dyn Future<Output = wasmtime_wasi_http::Result<()>> + Send>;
+type HttpSend = Box<
+    dyn Future<
+            Output = wasmtime_wasi_http::Result<(
+                http::Response<wasmtime_wasi_http::WasiBody>,
+                HttpIo,
+            )>,
+        > + Send,
+>;
+
+impl wasmtime_wasi_http::WasiHttpHooks for FixedUpstream {
+    fn send_request(
+        &mut self,
+        request: http::Request<wasmtime_wasi_http::WasiBody>,
+        options: Option<wasmtime_wasi_http::RequestOptions>,
+        io: HttpIo,
+    ) -> HttpSend {
+        if self.permits(request.uri()) {
+            let transport: &mut dyn wasmtime_wasi_http::WasiHttpHooks = Default::default();
+            transport.send_request(request, options, io)
+        } else {
+            Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+        }
+    }
+}
+
 struct ServiceHostData {
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    p3_upstream: Option<FixedUpstream>,
     table: ResourceTable,
     db: WasmtimeDbState,
     limiter: PeakMemoryLimiter,
@@ -1615,7 +1672,10 @@ impl WasiHttpView for ServiceHostData {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: Default::default(),
+            hooks: match &mut self.p3_upstream {
+                Some(policy) => policy,
+                None => Default::default(),
+            },
         }
     }
 }
@@ -1657,6 +1717,17 @@ impl HttpDbServiceRunner {
         db: WasmtimeDbState,
         max_memory_bytes: Option<usize>,
     ) -> Result<Self, String> {
+        Self::new_with_upstream(component_bytes, db, max_memory_bytes, None).await
+    }
+
+    /// Configure one optional origin for Preview 3 outbound requests.
+    pub async fn new_with_upstream(
+        component_bytes: &[u8],
+        db: WasmtimeDbState,
+        max_memory_bytes: Option<usize>,
+        origin: Option<&str>,
+    ) -> Result<Self, String> {
+        let upstream = FixedUpstream::parse(origin)?;
         let config = Config::new();
         let engine =
             Engine::new(&config).map_err(|err| format!("create Wasmtime engine: {err}"))?;
@@ -1669,6 +1740,17 @@ impl HttpDbServiceRunner {
             .exports(&engine)
             .any(|(name, _)| name.starts_with("wasi:http/handler@0.3."));
         if is_p3 {
+            use wasmtime_wasi::cli::{WasiCli, WasiCliView};
+            wasmtime_wasi::p3::bindings::cli::environment::add_to_linker::<_, WasiCli>(
+                &mut linker,
+                ServiceHostData::cli,
+            )
+            .map_err(|err| format!("register wasi:cli/environment: {err}"))?;
+            wasmtime_wasi_http::p3::bindings::http::client::add_to_linker::<
+                _,
+                wasmtime_wasi_http::WasiHttp,
+            >(&mut linker, ServiceHostData::http)
+            .map_err(|err| format!("register wasi:http/client: {err}"))?;
             use wasmtime_wasi::clocks::{WasiClocks, WasiClocksView};
             use wasmtime_wasi::p3::bindings::clocks::{system_clock, types};
             use wasmtime_wasi::p3::bindings::random::random;
@@ -1685,6 +1767,9 @@ impl HttpDbServiceRunner {
             >(&mut linker, ServiceHostData::http)
             .map_err(|err| format!("register wasi:http/types: {err}"))?;
         } else {
+            if origin.is_some() {
+                return Err("fixed upstream requires a Preview 3 service".into());
+            }
             wasmtime_wasi_http::p2::add_to_linker_async(&mut linker)
                 .map_err(|err| format!("register wasi:http interfaces: {err}"))?;
         }
@@ -1695,8 +1780,16 @@ impl HttpDbServiceRunner {
             .instantiate_pre(&component)
             .map_err(|err| format!("pre-instantiate HTTP+DB Component: {err}"))?;
 
+        let mut wasi = WasiCtxBuilder::new();
+        if let Some(uri) = &upstream.0 {
+            wasi.env(
+                "CALCIT_HTTP_UPSTREAM",
+                format!("{}://{}", uri.scheme().unwrap(), uri.authority().unwrap()),
+            );
+        }
         let host_data = ServiceHostData {
-            wasi: WasiCtxBuilder::new().build(),
+            wasi: wasi.build(),
+            p3_upstream: is_p3.then_some(upstream),
             http: WasiHttpCtx::new(),
             table: ResourceTable::new(),
             db,
@@ -2053,4 +2146,64 @@ async fn drain_bounded_body<E: std::fmt::Debug>(
         }
     }
     Ok(collected)
+}
+
+#[cfg(test)]
+mod fixed_upstream_tests {
+    use super::*;
+    use wasmtime_wasi_http::{Error, WasiHttpHooks};
+
+    #[tokio::test]
+    async fn only_the_configured_origin_receives_traffic() {
+        use std::io::{BufRead, BufReader, Write};
+        let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let denied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", allowed.local_addr().unwrap());
+        let other = format!("http://{}", denied.local_addr().unwrap());
+        denied.set_nonblocking(true).unwrap();
+        let mut policy = FixedUpstream::parse(Some(&origin)).unwrap();
+        let request = |origin: &str| {
+            http::Request::get(format!("{origin}/sample"))
+                .body(
+                    Full::new(Bytes::new())
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap()
+        };
+        let completion = || Box::new(async { Ok(()) }) as HttpIo;
+        for (policy, target) in [
+            (&mut FixedUpstream::default(), origin.as_str()),
+            (&mut policy, other.as_str()),
+        ] {
+            assert!(matches!(
+                Box::into_pin(policy.send_request(request(target), None, completion())).await,
+                Err(Error::HttpRequestDenied)
+            ));
+        }
+        assert_eq!(
+            denied.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = allowed.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /sample "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let (response, io) =
+            Box::into_pin(policy.send_request(request(&origin), None, completion()))
+                .await
+                .unwrap();
+        let task = tokio::spawn(Box::into_pin(io));
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "ok"
+        );
+        task.await.unwrap().unwrap();
+        server.join().unwrap();
+    }
 }
