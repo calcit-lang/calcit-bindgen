@@ -20,6 +20,7 @@ wasmtime-db = [
   "dep:wasmtime",
   "dep:wasmtime-wasi",
   "dep:wasmtime-wasi-http",
+  "wasmtime-wasi-http/p3",
 ]
 wasmtime-http = [
   "dep:bytes",
