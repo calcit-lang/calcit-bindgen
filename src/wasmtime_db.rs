@@ -1,5 +1,5 @@
 //! Bounded default-deny Wasmtime SQLite/KV host capability and HTTP+DB service runner
-//! for `calcit:db@0.1.0` (`wasi:http/proxy@0.2.12` + synchronous `sql` and `kv` imports).
+//! for P2 and P3 HTTP services using synchronous `calcit:db@0.1.0` SQL and KV imports.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -1630,14 +1630,19 @@ pub struct ServiceHttpResponse {
     pub leaked_tx_rolled_back: usize,
 }
 
-/// Reusable async Wasmtime runner binding `wasi:http/proxy@0.2.12` and `calcit:db@0.1.0`
+/// Reusable Wasmtime runner binding P2 proxies or P3 HTTP services with `calcit:db@0.1.0`
 /// under configurable linear memory and HTTP response body ceilings.
 pub struct HttpDbServiceRunner {
     store: Store<ServiceHostData>,
-    proxy: wasmtime_wasi_http::p2::bindings::Proxy,
+    handler: ServiceHandler,
     max_response_body_bytes: usize,
     turn_in_progress: bool,
     store_poisoned: bool,
+}
+
+enum ServiceHandler {
+    Proxy(wasmtime_wasi_http::p2::bindings::Proxy),
+    Service(wasmtime_wasi_http::p3::bindings::Service),
 }
 
 impl Drop for HttpDbServiceRunner {
@@ -1659,16 +1664,26 @@ impl HttpDbServiceRunner {
             .map_err(|err| format!("compile service Component: {err}"))?;
 
         let mut linker = Linker::<ServiceHostData>::new(&engine);
-        wasmtime_wasi_http::p2::add_to_linker_async(&mut linker)
-            .map_err(|err| format!("register wasi:http interfaces: {err}"))?;
+        let is_p3 = component
+            .component_type()
+            .exports(&engine)
+            .any(|(name, _)| name.starts_with("wasi:http/handler@0.3."));
+        if is_p3 {
+            wasmtime_wasi_http::p3::bindings::http::types::add_to_linker::<
+                _,
+                wasmtime_wasi_http::WasiHttp,
+            >(&mut linker, ServiceHostData::http)
+            .map_err(|err| format!("register wasi:http/types: {err}"))?;
+        } else {
+            wasmtime_wasi_http::p2::add_to_linker_async(&mut linker)
+                .map_err(|err| format!("register wasi:http interfaces: {err}"))?;
+        }
         add_to_linker(&mut linker, |data| &mut data.db)
             .map_err(|err| format!("register calcit:db interfaces: {err}"))?;
 
         let instance_pre = linker
             .instantiate_pre(&component)
             .map_err(|err| format!("pre-instantiate HTTP+DB Component: {err}"))?;
-        let proxy_pre = ProxyPre::new(instance_pre)
-            .map_err(|err| format!("bind wasi:http/proxy world: {err}"))?;
 
         let host_data = ServiceHostData {
             wasi: WasiCtxBuilder::new().build(),
@@ -1679,14 +1694,27 @@ impl HttpDbServiceRunner {
         };
         let mut store = Store::new(&engine, host_data);
         store.limiter(|data| &mut data.limiter);
-        let proxy = proxy_pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|err| format!("instantiate HTTP+DB Component: {err}"))?;
+        let handler = if is_p3 {
+            let pre = wasmtime_wasi_http::p3::bindings::ServicePre::new(instance_pre)
+                .map_err(|err| format!("bind wasi:http/service world: {err}"))?;
+            ServiceHandler::Service(
+                pre.instantiate_async(&mut store)
+                    .await
+                    .map_err(|err| format!("instantiate HTTP+DB Component: {err}"))?,
+            )
+        } else {
+            let pre = ProxyPre::new(instance_pre)
+                .map_err(|err| format!("bind wasi:http/proxy world: {err}"))?;
+            ServiceHandler::Proxy(
+                pre.instantiate_async(&mut store)
+                    .await
+                    .map_err(|err| format!("instantiate HTTP+DB Component: {err}"))?,
+            )
+        };
 
         Ok(Self {
             store,
-            proxy,
+            handler,
             max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
             turn_in_progress: false,
             store_poisoned: false,
@@ -1757,34 +1785,100 @@ impl HttpDbServiceRunner {
             builder = builder.header("host", "localhost");
         }
         let body_stream = Full::new(Bytes::from(body)).map_err(|never: Infallible| match never {});
-        let request = builder
+        let mut request = builder
             .body(body_stream)
             .map_err(|err| format!("build HTTP request: {err}"))?;
 
-        let req_resource = self
-            .store
-            .data_mut()
-            .http()
-            .new_incoming_request(Scheme::Http, request)
-            .map_err(|err| format!("allocate incoming-request resource: {err}"))?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let out_resource = self
-            .store
-            .data_mut()
-            .http()
-            .new_response_outparam(tx)
-            .map_err(|err| format!("allocate response-outparam resource: {err}"))?;
+        let turn_result = match &self.handler {
+            ServiceHandler::Proxy(proxy) => {
+                let req_resource = self
+                    .store
+                    .data_mut()
+                    .http()
+                    .new_incoming_request(Scheme::Http, request)
+                    .map_err(|err| format!("allocate incoming-request resource: {err}"))?;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let out_resource = self
+                    .store
+                    .data_mut()
+                    .http()
+                    .new_response_outparam(tx)
+                    .map_err(|err| format!("allocate response-outparam resource: {err}"))?;
 
-        self.turn_in_progress = true;
-        let turn_result = drive_http_turn(
-            &self.proxy,
-            &mut self.store,
-            req_resource,
-            out_resource,
-            rx,
-            self.max_response_body_bytes,
-        )
-        .await;
+                self.turn_in_progress = true;
+                drive_http_turn(
+                    proxy,
+                    &mut self.store,
+                    req_resource,
+                    out_resource,
+                    rx,
+                    self.max_response_body_bytes,
+                )
+                .await
+            }
+            ServiceHandler::Service(service) => {
+                // P3 takes authority and scheme from the URI, including for origin-form requests.
+                if request.uri().authority().is_none() {
+                    let authority = request
+                        .headers()
+                        .get(http::header::HOST)
+                        .and_then(|host| host.to_str().ok())
+                        .ok_or_else(|| "invalid HTTP Host header".to_owned())?;
+                    let uri = http::Uri::builder()
+                        .scheme("http")
+                        .authority(authority)
+                        .path_and_query(
+                            request
+                                .uri()
+                                .path_and_query()
+                                .map_or("/", |path| path.as_str()),
+                        )
+                        .build()
+                        .map_err(|err| format!("build absolute request URI: {err}"))?;
+                    *request.uri_mut() = uri;
+                }
+                self.turn_in_progress = true;
+                let (req, io) = wasmtime_wasi_http::p3::Request::from_http(
+                    self.store.data_mut().http().hooks,
+                    request,
+                );
+                let limit = self.max_response_body_bytes;
+                self.store
+                    .run_concurrent(async |cx| {
+                        let (response, ()) = tokio::try_join!(
+                            async {
+                                let res = service
+                                    .handle(cx, req)
+                                    .await
+                                    .map_err(|err| (true, format!("handler trap/error: {err}")))?
+                                    .map_err(|code| {
+                                        (
+                                            false,
+                                            format!(
+                                                "guest returned wasi:http error-code: {code:?}"
+                                            ),
+                                        )
+                                    })?;
+                                let response =
+                                    cx.with(|s| res.into_http(s, async { Ok(()) })).map_err(
+                                        |err| (true, format!("convert guest response: {err}")),
+                                    )?;
+                                drain_hyper_response(response, limit)
+                                    .await
+                                    .map_err(|err| (true, err))
+                            },
+                            async {
+                                io.await
+                                    .map_err(|err| (true, format!("consume request body: {err:?}")))
+                            }
+                        )?;
+                        Ok(response)
+                    })
+                    .await
+                    .map_err(|err| (true, format!("drive HTTP service: {err:#}")))
+                    .and_then(|out| out)
+            }
+        };
         let cleanup_res = self.store.data_mut().db.rollback_all_open_transactions();
         self.turn_in_progress = false;
 
@@ -1903,8 +1997,8 @@ async fn drive_http_turn(
     Ok((status, headers, body))
 }
 
-async fn drain_hyper_response(
-    received: http::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>,
+async fn drain_hyper_response<E: std::fmt::Debug>(
+    received: http::Response<impl BodyExt<Data = Bytes, Error = E> + Unpin>,
     max_response_body_bytes: usize,
 ) -> Result<(u16, Vec<(String, Vec<u8>)>, Vec<u8>), String> {
     let status = received.status().as_u16();
@@ -1917,8 +2011,8 @@ async fn drain_hyper_response(
     Ok((status, headers, body))
 }
 
-async fn drain_bounded_body(
-    mut body: wasmtime_wasi_http::p2::body::HyperOutgoingBody,
+async fn drain_bounded_body<E: std::fmt::Debug>(
+    mut body: impl BodyExt<Data = Bytes, Error = E> + Unpin,
     max_response_body_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let mut collected = Vec::new();

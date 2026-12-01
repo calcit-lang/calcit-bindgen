@@ -54,4 +54,5 @@ let mut runner = HttpDbServiceRunner::new(&component_bytes, db, Some(8 * 1024 * 
 - `DbConfig::default()` 默认拒绝所有 SQL read / write / DDL 与所有 KV 键，需由宿主显式授权。
 - SQLite 后端 `SqliteSqlBackend` 拒绝多语句拼接、未闭合字面量以及显式 `BEGIN` / `COMMIT` / `ROLLBACK` / `ATTACH` / `PRAGMA` 等控制语句；事务通过宿主管理的 `SAVEPOINT` 追踪，并在每次 HTTP turn 结束后自动回滚泄漏的未提交事务。
 - 查询行数上限默认 `1024`、`rows-json` 字节上限默认 `60 KiB`（匹配 Calcit `try-parse-json` 64 KiB 输入上限），超出上限直接返回 `DbError::InvalidQuery`。
-- `HttpDbServiceRunner` 为单实例提供 `wasmtime::ResourceLimiter` 线性内存硬上限（默认 `8 MiB`）并在每次响应中报告峰值内存与回滚的泄漏事务数。
+- `HttpDbServiceRunner` 为每个 guest 线性内存设置硬上限（默认 `8 MiB`）。响应中的峰值是观察到的最大单个线性内存大小，同时单独报告本次回滚的事务数。
+- 宿主按组件导出选择 P2 incoming-handler 或 P3 handler。P3 服务可通过相同的 `handle_request` 入口使用已授权的 SQL/KV，宿主收集响应时仍限制正文大小。P3 当前注册 HTTP types 和数据库接口；请求出站网络权限由后续工作处理。生成的 http-service WIT 仍为 P2。
