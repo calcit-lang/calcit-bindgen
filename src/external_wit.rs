@@ -136,6 +136,27 @@ fn compare(
                     child(x.ty, y.ty).map_err(|e| format!("case {}: {e}", x.name))?;
                 }
             }
+            (TypeDefKind::Variant(variant), TypeDefKind::Enum(enumeration)) => {
+                if variant.cases.len() != enumeration.cases.len() {
+                    return Err("different variant and enum case counts".into());
+                }
+                for (index, (case, member)) in
+                    variant.cases.iter().zip(&enumeration.cases).enumerate()
+                {
+                    if case.ty.is_some() {
+                        return Err(format!(
+                            "variant case '{}' has a payload, external enum has none",
+                            case.name
+                        ));
+                    }
+                    if case.name != member.name {
+                        return Err(format!(
+                            "enum case {index}: Calcit uses '{}', external WIT uses '{}'",
+                            case.name, member.name
+                        ));
+                    }
+                }
+            }
             (TypeDefKind::Enum(x), TypeDefKind::Enum(y))
                 if x.cases
                     .iter()
@@ -167,4 +188,39 @@ fn compare(
     }
     checked.insert(pair);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_free_variants_accept_only_matching_external_enum_discriminants() {
+        let signature = |declaration: &str| {
+            let mut resolve = Resolve::default();
+            let package = resolve
+                .push_str(
+                    "case.wit",
+                    &format!("package test:layout; interface sample {{ {declaration} }}"),
+                )
+                .unwrap();
+            let interface = resolve.packages[package].interfaces["sample"];
+            let ty = Type::Id(resolve.interfaces[interface].types["color"]);
+            (resolve, Some(ty))
+        };
+        let (external, result) = signature("enum color { red, blue }");
+        for (generated, ok) in [
+            ("variant color { red, blue }", true),
+            ("variant color { blue, red }", false),
+            ("variant color { red, blue(u32) }", false),
+            ("variant color { red }", false),
+        ] {
+            let (calcit, ty) = signature(generated);
+            assert_eq!(
+                compare(&calcit, ty, &external, result, &mut HashSet::new()).is_ok(),
+                ok,
+                "{generated}"
+            );
+        }
+    }
 }
