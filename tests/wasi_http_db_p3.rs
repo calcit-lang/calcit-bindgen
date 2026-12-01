@@ -104,6 +104,34 @@ async fn p3_service_preserves_db_state_permissions_and_turn_cleanup() {
                 (status, body, leaks)
             );
         }
+        let epoch_seconds = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let before = epoch_seconds();
+        let created = runner
+            .handle_request(http::Method::POST, "/create-event", vec![], vec![])
+            .await
+            .unwrap();
+        let after = epoch_seconds();
+        assert_eq!(created.status, 201);
+        let key = std::str::from_utf8(&created.body)
+            .unwrap()
+            .strip_prefix("app:event:")
+            .unwrap();
+        assert_eq!(key.len(), 16);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        let saved = runner
+            .handle_request(http::Method::GET, &format!("/event/{key}"), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(saved.status, 200);
+        assert!(
+            (before.min(after)..=before.max(after))
+                .contains(&i64::from_be_bytes(saved.body.try_into().unwrap()))
+        );
         let ack = runner
             .handle_request(http::Method::GET, "/ack", vec![], vec![])
             .await

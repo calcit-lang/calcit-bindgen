@@ -1669,6 +1669,16 @@ impl HttpDbServiceRunner {
             .exports(&engine)
             .any(|(name, _)| name.starts_with("wasi:http/handler@0.3."));
         if is_p3 {
+            use wasmtime_wasi::clocks::{WasiClocks, WasiClocksView};
+            use wasmtime_wasi::p3::bindings::clocks::{system_clock, types};
+            use wasmtime_wasi::p3::bindings::random::random;
+            use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
+            types::add_to_linker::<_, WasiClocks>(&mut linker, ServiceHostData::clocks)
+                .map_err(|err| format!("register wasi:clocks/types: {err}"))?;
+            system_clock::add_to_linker::<_, WasiClocks>(&mut linker, ServiceHostData::clocks)
+                .map_err(|err| format!("register wasi:clocks/system-clock: {err}"))?;
+            random::add_to_linker::<_, WasiRandom>(&mut linker, ServiceHostData::random)
+                .map_err(|err| format!("register wasi:random/random: {err}"))?;
             wasmtime_wasi_http::p3::bindings::http::types::add_to_linker::<
                 _,
                 wasmtime_wasi_http::WasiHttp,

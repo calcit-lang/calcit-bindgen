@@ -16,6 +16,20 @@ impl wasip3::exports::http::handler::Guest for Probe {
         let path = req.get_path_with_query().unwrap_or_default();
         let (status, data) = match path.as_str() {
             "/authority" => (200, req.get_authority().unwrap().into_bytes()),
+            "/create-event" => {
+                let now = wasip3::clocks::system_clock::now();
+                let id = wasip3::random::random::get_random_u64();
+                let key = format!("app:event:{id:016x}");
+                kv::set(&key, &now.seconds.to_be_bytes(), None).unwrap();
+                (201, key.into_bytes())
+            }
+            key if key.starts_with("/event/") => {
+                let key = format!("app:event:{}", &key["/event/".len()..]);
+                match kv::get(&key).unwrap() {
+                    Some(value) => (200, value),
+                    None => (404, vec![]),
+                }
+            }
             "/write" => {
                 kv::set("app:key", &[0, 255, 65], None).unwrap();
                 (201, vec![])
