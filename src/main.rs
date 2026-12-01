@@ -16,7 +16,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Validate a supported native or Component Interface IR contract.
-    Validate { input: PathBuf },
+    Validate {
+        input: PathBuf,
+        /// Check the binding value layouts against an external, single-world WIT package before embedding it.
+        #[arg(long)]
+        wit: Option<PathBuf>,
+    },
     /// Compare two validated Interface IR v2/v3 contracts.
     Diff {
         old: PathBuf,
@@ -79,8 +84,14 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Validate { input } => {
+        Command::Validate { input, wit } => {
             let contract = load_contract(input)?;
+            if let Some(path) = wit {
+                let InterfaceContract::Component(document) = &contract else {
+                    return Err("--wit requires a Component Interface IR contract".to_owned());
+                };
+                calcit_bindgen::validate_external_wit(document, &path)?;
+            }
             println!(
                 "valid {} Interface IR v{}: {} {} ({} declarations, {} definitions)",
                 contract.kind_name(),

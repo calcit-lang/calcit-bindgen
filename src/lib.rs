@@ -4,6 +4,7 @@ mod calcit;
 mod compatibility;
 mod component;
 mod db_adapter;
+mod external_wit;
 mod generate;
 mod host_scaffold;
 mod http_adapter;
@@ -27,6 +28,7 @@ pub use component::{
     package_wasi_http_proxy, package_wasi_http_service,
 };
 pub use db_adapter::{WASI_DB_WIT, render_calcit_db_bindings};
+pub use external_wit::validate_external_wit;
 pub use generate::{
     ArtifactDigest, CALCIT_BINDINGS_FILE, CALCIT_DB_BINDINGS_FILE, COMPONENT_FILE, CheckIssue,
     CheckIssueKind, CheckReport, ContractKind, GenerationBackend, INTERFACE_FILE, MANIFEST_FILE,
