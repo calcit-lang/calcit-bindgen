@@ -620,27 +620,183 @@ fn loads_native_v3_export_envelope_with_numeric_widths() {
 }
 
 #[test]
-fn native_v4_accepts_existing_value_types_but_rejects_unimplemented_kinds() {
+fn native_v4_validates_unions_and_ffi_resources_and_enforces_version_boundaries() {
     let mut source = document();
     source.version = 4;
+    source.declarations.push(Declaration::Struct {
+        id: "demo/Regex".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Regex".to_owned(),
+        type_parameters: vec![],
+        fields: vec![
+            StructField {
+                name: "handle".to_owned(),
+                type_ir: Type::FfiResource,
+            },
+            StructField {
+                name: "source".to_owned(),
+                type_ir: Type::String,
+            },
+        ],
+    });
+    source.declarations.push(Declaration::Union {
+        id: "demo/Pattern".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Pattern".to_owned(),
+        members: vec![
+            Type::String,
+            Type::Struct {
+                id: "demo/Regex".to_owned(),
+                arguments: vec![],
+            },
+        ],
+    });
+    source.definitions.push(Definition {
+        id: "demo/is-match".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "is-match".to_owned(),
+        doc: String::new(),
+        logical_schema: String::new(),
+        signature: Some(FunctionSignature {
+            parameters: vec![
+                Parameter {
+                    position: 0,
+                    type_ir: Type::Union {
+                        id: "demo/Pattern".to_owned(),
+                    },
+                },
+                Parameter {
+                    position: 1,
+                    type_ir: Type::String,
+                },
+            ],
+            result: Type::Bool,
+        }),
+        lowering: Lowering {
+            backend: Some("native".to_owned()),
+            target: None,
+            kind: Some("dylib-method".to_owned()),
+            symbol: Some("is_match".to_owned()),
+            invoke: Some("sync".to_owned()),
+            transport: Some("edn-buffer-v1".to_owned()),
+            raw: String::new(),
+        },
+        status: DefinitionStatus::Supported,
+        diagnostic_codes: vec![],
+    });
     let envelope = export_envelope(&source, vec![]);
-    assert_eq!(load_json(&envelope).expect("v4 value-type subset"), source);
-
-    let mut union = envelope.clone();
-    union["data"]["interface"]["declarations"][0]["kind"] = serde_json::json!("union");
-    assert!(
-        load_json(&union)
-            .unwrap_err()
-            .contains("unknown variant `union`")
+    assert_eq!(
+        load_json(&envelope).expect("valid native v4 envelope"),
+        source
     );
 
-    let mut resource = envelope.clone();
-    resource["data"]["interface"]["definitions"][0]["signature"]["result"] =
-        serde_json::json!({"kind": "ffi-resource"});
+    let mut single_member = source.clone();
+    single_member.declarations[2] = Declaration::Union {
+        id: "demo/Pattern".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Pattern".to_owned(),
+        members: vec![Type::String],
+    };
     assert!(
-        load_json(&resource)
+        validate_document(&single_member)
             .unwrap_err()
-            .contains("unknown variant `ffi-resource`")
+            .contains("at least 2 members")
+    );
+
+    let mut duplicate_member = source.clone();
+    duplicate_member.declarations[2] = Declaration::Union {
+        id: "demo/Pattern".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Pattern".to_owned(),
+        members: vec![Type::String, Type::String],
+    };
+    assert!(
+        validate_document(&duplicate_member)
+            .unwrap_err()
+            .contains("repeats an identical member")
+    );
+
+    let mut wrong_target = source.clone();
+    wrong_target.definitions[1]
+        .signature
+        .as_mut()
+        .unwrap()
+        .parameters[0]
+        .type_ir = Type::Union {
+        id: "demo/Person".to_owned(),
+    };
+    assert!(
+        validate_document(&wrong_target)
+            .unwrap_err()
+            .contains("as union, but it is struct")
+    );
+
+    let mut v3_union = document();
+    v3_union.version = 3;
+    v3_union.declarations.push(Declaration::Union {
+        id: "demo/TextOrNum".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "TextOrNum".to_owned(),
+        members: vec![Type::String, Type::Number],
+    });
+    assert!(
+        validate_document(&v3_union)
+            .unwrap_err()
+            .contains("union declarations require Native Interface IR v4")
+    );
+
+    let mut v3_resource = document();
+    v3_resource.version = 3;
+    v3_resource.definitions[0]
+        .signature
+        .as_mut()
+        .unwrap()
+        .result = Type::FfiResource;
+    assert!(
+        validate_document(&v3_resource)
+            .unwrap_err()
+            .contains("FfiResource requires Native Interface IR v4")
+    );
+
+    let component_union = component_v4_with_declaration(
+        Declaration::Union {
+            id: "stream-declaration/TextOrNum".to_owned(),
+            namespace: "stream-declaration".to_owned(),
+            name: "TextOrNum".to_owned(),
+            members: vec![Type::String, Type::Number],
+        },
+        Type::Union {
+            id: "stream-declaration/TextOrNum".to_owned(),
+        },
+        false,
+    );
+    assert!(
+        validate_component_document(&component_union)
+            .unwrap_err()
+            .contains("union declarations are only supported in Native Interface IR v4")
+    );
+
+    let component_resource = component_v4_with_declaration(
+        Declaration::Struct {
+            id: "stream-declaration/Handle".to_owned(),
+            namespace: "stream-declaration".to_owned(),
+            name: "Handle".to_owned(),
+            type_parameters: vec![],
+            fields: vec![StructField {
+                name: "raw".to_owned(),
+                type_ir: Type::FfiResource,
+            }],
+        },
+        Type::Struct {
+            id: "stream-declaration/Handle".to_owned(),
+            arguments: vec![],
+        },
+        false,
+    );
+    assert!(
+        validate_component_document(&component_resource)
+            .unwrap_err()
+            .contains("FfiResource requires Native Interface IR v4")
     );
 
     let mut future = envelope;
@@ -653,13 +809,70 @@ fn native_v4_accepts_existing_value_types_but_rejects_unimplemented_kinds() {
 }
 
 #[test]
+fn compatibility_diff_tracks_v4_union_and_ffi_resource_changes() {
+    let mut old = document();
+    old.version = 4;
+    old.declarations.push(Declaration::Union {
+        id: "demo/Input".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Input".to_owned(),
+        members: vec![Type::String, Type::Number],
+    });
+
+    let mut added_union = old.clone();
+    added_union.declarations.push(Declaration::Union {
+        id: "demo/Extra".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Extra".to_owned(),
+        members: vec![Type::String, Type::FfiResource],
+    });
+    let additive = compare(&old, &added_union);
+    assert!(additive.compatible);
+    assert_eq!(additive.changes.len(), 1);
+    assert_eq!(additive.changes[0].kind, ChangeKind::Additive);
+    assert_eq!(additive.changes[0].path, "declarations.demo/Extra");
+
+    let mut changed_member = old.clone();
+    changed_member.declarations[1] = Declaration::Union {
+        id: "demo/Input".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Input".to_owned(),
+        members: vec![Type::String, Type::FfiResource],
+    };
+    let breaking = compare(&old, &changed_member);
+    assert!(!breaking.compatible);
+    assert!(
+        breaking
+            .changes
+            .iter()
+            .any(|change| change.path == "declarations.demo/Input.members[1]")
+    );
+
+    let mut expanded_union = old.clone();
+    expanded_union.declarations[1] = Declaration::Union {
+        id: "demo/Input".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "Input".to_owned(),
+        members: vec![Type::String, Type::Number, Type::Bool],
+    };
+    let length_breaking = compare(&old, &expanded_union);
+    assert!(!length_breaking.compatible);
+    assert!(
+        length_breaking
+            .changes
+            .iter()
+            .any(|change| change.path == "declarations.demo/Input.members.length")
+    );
+}
+
+#[test]
 fn rejects_unknown_versions_and_missing_declarations() {
     let mut old = document();
     old.version = 1;
     assert!(
         validate_document(&old)
             .unwrap_err()
-            .contains("supports v2, v3, and the v4 value-type subset")
+            .contains("supports v2, v3, and v4")
     );
 
     let mut missing = document();

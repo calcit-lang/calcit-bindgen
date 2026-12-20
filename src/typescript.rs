@@ -178,6 +178,19 @@ fn render_declaration(
             }
             output.push_str(";\n\n");
         }
+        Declaration::Union { id, members, .. } => {
+            writeln!(output, "export type {} =", names.declarations[id]).expect("write to String");
+            for (index, member) in members.iter().enumerate() {
+                let rendered = render_type(
+                    member,
+                    names,
+                    &format!("declarations.{id}.members[{index}]"),
+                )?;
+                let separator = if index == 0 { "  " } else { "  | " };
+                writeln!(output, "{separator}{rendered}").expect("write to String");
+            }
+            output.push_str(";\n\n");
+        }
     }
     Ok(())
 }
@@ -199,6 +212,9 @@ fn render_type(type_ir: &Type, names: &TypeScriptNames, path: &str) -> Result<St
         | Type::Float64 => Ok("number".to_owned()),
         Type::String => Ok("string".to_owned()),
         Type::Buffer => Ok("Uint8Array".to_owned()),
+        Type::FfiResource => Err(format!(
+            "{path}: FfiResource is only supported by native Rust and Calcit FFI bindings"
+        )),
         Type::ReadableByteStream => Err(format!(
             "{path}: ReadableByteStream is only supported by the Component WIT backend"
         )),
@@ -237,6 +253,11 @@ fn render_type(type_ir: &Type, names: &TypeScriptNames, path: &str) -> Result<St
                 ))
             }
         }
+        Type::Union { id } => names
+            .declarations
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("{path}: missing Interface IR declaration {id}")),
         Type::TypeParameter { name } => type_parameter(name),
     }
 }
