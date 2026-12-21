@@ -119,6 +119,7 @@ fn render_type(type_ir: &Type) -> Result<String, String> {
         Type::Float64 => Ok("'Float64".to_owned()),
         Type::String => Ok("'String".to_owned()),
         Type::Buffer => Ok("'Buffer".to_owned()),
+        Type::FfiResource => Ok("'FfiResource".to_owned()),
         Type::ReadableByteStream => {
             Err("ReadableByteStream is only supported by the Component WIT backend".to_owned())
         }
@@ -143,6 +144,7 @@ fn render_type(type_ir: &Type) -> Result<String, String> {
                 ))
             }
         }
+        Type::Union { id } => Ok(format!("'{id}")),
         Type::TypeParameter { name } => Err(format!(
             "callable Calcit wrapper cannot expose declaration type parameter {name}"
         )),

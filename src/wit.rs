@@ -446,6 +446,11 @@ fn render_component_declarations(
                     .expect("write to String");
                 }
             }
+            Declaration::Union { id, .. } => {
+                return Err(format!(
+                    "declarations.{id}: union declarations are not representable in Component WIT"
+                ));
+            }
         }
         output.push_str("  }\n");
     }
@@ -629,6 +634,11 @@ fn render_declaration(
             }
             output.push_str("  }\n\n");
         }
+        Declaration::Union { id, .. } => {
+            return Err(format!(
+                "declarations.{id}: union declarations are not representable in WIT"
+            ));
+        }
     }
     Ok(())
 }
@@ -650,6 +660,9 @@ fn render_type(type_ir: &Type, names: &WitNames, path: &str) -> Result<Option<St
         Type::Float64 => Ok(Some("f64".to_owned())),
         Type::String => Ok(Some("string".to_owned())),
         Type::Buffer => Ok(Some("list<u8>".to_owned())),
+        Type::FfiResource => Err(format!(
+            "{path}: FfiResource is only supported by native Rust and Calcit FFI bindings and is not representable in WIT"
+        )),
         Type::ReadableByteStream => Err(format!(
             "{path}: ReadableByteStream is only supported by Component Interface IR v4"
         )),
@@ -688,6 +701,7 @@ fn render_type(type_ir: &Type, names: &WitNames, path: &str) -> Result<Option<St
                     .clone(),
             ))
         }
+        Type::Union { id } => Err(format!("{path}: union {id} is not representable in WIT")),
         Type::TypeParameter { name } => Err(format!(
             "{path}: type parameter {name} is not representable in WIT"
         )),

@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::{
     ComponentDefinition, ComponentDirection, ComponentDocument, ComponentInvocation, Declaration,
     Definition, DefinitionStatus, Document, EnumVariant, FunctionSignature, Lowering, StructField,
+    Type,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -315,6 +316,29 @@ fn compare_declaration(
             );
             compare_enum_variants(path, old_variants, new_variants, changes);
         }
+        (
+            Declaration::Union {
+                namespace: old_namespace,
+                name: old_name,
+                members: old_members,
+                ..
+            },
+            Declaration::Union {
+                namespace: new_namespace,
+                name: new_name,
+                members: new_members,
+                ..
+            },
+        ) => {
+            compare_value(
+                format!("{path}.namespace"),
+                old_namespace,
+                new_namespace,
+                changes,
+            );
+            compare_value(format!("{path}.name"), old_name, new_name, changes);
+            compare_union_members(path, old_members, new_members, changes);
+        }
         _ => changes.push(breaking(
             format!("{path}.kind"),
             format!("changed from {} to {}", old.kind(), new.kind()),
@@ -375,6 +399,24 @@ fn compare_enum_variants(
             format!("{path}.variants[{index}].payload"),
             &old_variant.payload,
             &new_variant.payload,
+            changes,
+        );
+    }
+}
+
+/// Compare ordered union members because callers and codecs match on the closed member set.
+fn compare_union_members(path: &str, old: &[Type], new: &[Type], changes: &mut Vec<Change>) {
+    compare_length(
+        format!("{path}.members.length"),
+        old.len(),
+        new.len(),
+        changes,
+    );
+    for (index, (old_member, new_member)) in old.iter().zip(new).enumerate() {
+        compare_value(
+            format!("{path}.members[{index}]"),
+            old_member,
+            new_member,
             changes,
         );
     }

@@ -6,7 +6,8 @@ use crate::{Declaration, Definition, Document, Type};
 /// Render strict synchronous `edn-buffer-v1` Rust bindings.
 pub(crate) fn render(document: &Document) -> Result<String, String> {
     validate_lowerings(document)?;
-    let names = RustNames::new(document)?;
+    let uses_ffi_resource = document_uses_ffi_resource(document);
+    let names = RustNames::new(document, uses_ffi_resource)?;
     let mut output = String::new();
     writeln!(
         output,
@@ -15,6 +16,9 @@ pub(crate) fn render(document: &Document) -> Result<String, String> {
     )
     .expect("write to String");
     output.push_str(CODEC_PRELUDE);
+    if uses_ffi_resource {
+        output.push_str(RESOURCE_CODEC_PRELUDE);
+    }
 
     for declaration in &document.declarations {
         render_declaration(&mut output, declaration, &names)?;
@@ -36,7 +40,7 @@ struct RustNames {
 }
 
 impl RustNames {
-    fn new(document: &Document) -> Result<Self, String> {
+    fn new(document: &Document, uses_ffi_resource: bool) -> Result<Self, String> {
         let service = format!("{}Ffi", upper_name(&document.package));
         let mut types = BTreeMap::new();
         let mut methods = BTreeMap::new();
@@ -48,6 +52,12 @@ impl RustNames {
             service.clone(),
             format!("<generated service trait for package {}>", document.package),
         );
+        if uses_ffi_resource {
+            seen_types.insert(
+                "CalcitFfiResource".to_owned(),
+                "<generated FfiResource handle type>".to_owned(),
+            );
+        }
         for declaration in &document.declarations {
             let name = upper_name(declaration.id());
             insert_unique(&mut seen_types, &name, declaration.id(), "Rust type")?;
@@ -189,6 +199,23 @@ fn render_declaration(
             }
             output.push_str("}\n\n");
             render_enum_codec(output, declaration, names)?;
+        }
+        Declaration::Union { id, members, .. } => {
+            writeln!(output, "#[derive(Debug, Clone, PartialEq)]").expect("write to String");
+            writeln!(output, "pub enum {} {{", names.types[id]).expect("write to String");
+            let mut seen = BTreeSet::new();
+            for member in members {
+                let variant_name = union_member_variant_name(member, names)?;
+                if !seen.insert(variant_name.clone()) {
+                    return Err(format!(
+                        "Rust union variant name collision in {id}: {variant_name}"
+                    ));
+                }
+                let member_type = render_type(member, names)?;
+                writeln!(output, "    {variant_name}({member_type}),").expect("write to String");
+            }
+            output.push_str("}\n\n");
+            render_union_codec(output, declaration, names)?;
         }
     }
     Ok(())
@@ -336,6 +363,153 @@ fn render_enum_codec(
     Ok(())
 }
 
+fn render_union_codec(
+    output: &mut String,
+    declaration: &Declaration,
+    names: &RustNames,
+) -> Result<(), String> {
+    let Declaration::Union {
+        id, name, members, ..
+    } = declaration
+    else {
+        unreachable!()
+    };
+    writeln!(output, "impl CalcitEdnCodec for {} {{", names.types[id]).expect("write to String");
+    output.push_str(
+        "    fn decode_edn(value: cirru_edn::Edn, path: &str) -> Result<Self, String> {\n        let mut errors = Vec::new();\n",
+    );
+    for (index, member) in members.iter().enumerate() {
+        let variant_name = union_member_variant_name(member, names)?;
+        let member_type = render_type(member, names)?;
+        let input_expr = if index + 1 < members.len() {
+            "value.clone()"
+        } else {
+            "value"
+        };
+        writeln!(
+            output,
+            "        match <{member_type} as CalcitEdnCodec>::decode_edn({input_expr}, path) {{\n            Ok(decoded) => return Ok(Self::{variant_name}(decoded)),\n            Err(error) => errors.push(error),\n        }}"
+        )
+        .expect("write to String");
+    }
+    writeln!(
+        output,
+        "        Err(format!(\"{{path}}: value did not match any member of union {name}: {{}}\", errors.join(\"; \")))\n    }}\n\n    fn encode_edn(self) -> cirru_edn::Edn {{\n        match self {{"
+    )
+    .expect("write to String");
+    for member in members {
+        let variant_name = union_member_variant_name(member, names)?;
+        writeln!(
+            output,
+            "            Self::{variant_name}(value) => value.encode_edn(),"
+        )
+        .expect("write to String");
+    }
+    output.push_str("        }\n    }\n}\n\n");
+    Ok(())
+}
+
+fn union_member_variant_name(type_ir: &Type, names: &RustNames) -> Result<String, String> {
+    match type_ir {
+        Type::Unit => Ok("Unit".to_owned()),
+        Type::Bool => Ok("Bool".to_owned()),
+        Type::Number => Ok("Number".to_owned()),
+        Type::Int8 => Ok("Int8".to_owned()),
+        Type::Uint8 => Ok("Uint8".to_owned()),
+        Type::Int16 => Ok("Int16".to_owned()),
+        Type::Uint16 => Ok("Uint16".to_owned()),
+        Type::Int32 => Ok("Int32".to_owned()),
+        Type::Uint32 => Ok("Uint32".to_owned()),
+        Type::Int64 => Ok("Int64".to_owned()),
+        Type::Uint64 => Ok("Uint64".to_owned()),
+        Type::Float32 => Ok("Float32".to_owned()),
+        Type::Float64 => Ok("Float64".to_owned()),
+        Type::String => Ok("String".to_owned()),
+        Type::Buffer => Ok("Buffer".to_owned()),
+        Type::FfiResource => Ok("FfiResource".to_owned()),
+        Type::ReadableByteStream => {
+            Err("ReadableByteStream is only supported by the Component WIT backend".to_owned())
+        }
+        Type::List { item } => Ok(format!("List{}", union_member_variant_name(item, names)?)),
+        Type::Option { item } => Ok(format!("Option{}", union_member_variant_name(item, names)?)),
+        Type::Result { ok, error } => Ok(format!(
+            "Result{}{}",
+            union_member_variant_name(ok, names)?,
+            union_member_variant_name(error, names)?
+        )),
+        Type::Struct { id, arguments } | Type::Enum { id, arguments } => {
+            let mut output = names
+                .types
+                .get(id)
+                .ok_or_else(|| format!("missing Rust name for declaration {id}"))?
+                .clone();
+            for argument in arguments {
+                output.push_str(&union_member_variant_name(argument, names)?);
+            }
+            Ok(output)
+        }
+        Type::Union { id } => names
+            .types
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("missing Rust name for declaration {id}")),
+        Type::TypeParameter { name } => Ok(upper_name(name)),
+    }
+}
+
+fn document_uses_ffi_resource(document: &Document) -> bool {
+    document
+        .declarations
+        .iter()
+        .any(|declaration| match declaration {
+            Declaration::Struct { fields, .. } => fields
+                .iter()
+                .any(|field| type_uses_ffi_resource(&field.type_ir)),
+            Declaration::Enum { variants, .. } => variants
+                .iter()
+                .any(|variant| variant.payload.iter().any(type_uses_ffi_resource)),
+            Declaration::Union { members, .. } => members.iter().any(type_uses_ffi_resource),
+        })
+        || document.definitions.iter().any(|definition| {
+            definition.signature.as_ref().is_some_and(|signature| {
+                signature
+                    .parameters
+                    .iter()
+                    .any(|parameter| type_uses_ffi_resource(&parameter.type_ir))
+                    || type_uses_ffi_resource(&signature.result)
+            })
+        })
+}
+
+fn type_uses_ffi_resource(type_ir: &Type) -> bool {
+    match type_ir {
+        Type::FfiResource => true,
+        Type::List { item } | Type::Option { item } => type_uses_ffi_resource(item),
+        Type::Result { ok, error } => type_uses_ffi_resource(ok) || type_uses_ffi_resource(error),
+        Type::Struct { arguments, .. } | Type::Enum { arguments, .. } => {
+            arguments.iter().any(type_uses_ffi_resource)
+        }
+        Type::Unit
+        | Type::Bool
+        | Type::Number
+        | Type::Int8
+        | Type::Uint8
+        | Type::Int16
+        | Type::Uint16
+        | Type::Int32
+        | Type::Uint32
+        | Type::Int64
+        | Type::Uint64
+        | Type::Float32
+        | Type::Float64
+        | Type::String
+        | Type::Buffer
+        | Type::ReadableByteStream
+        | Type::Union { .. }
+        | Type::TypeParameter { .. } => false,
+    }
+}
+
 fn render_service_trait(
     output: &mut String,
     document: &Document,
@@ -473,6 +647,7 @@ fn render_type(type_ir: &Type, names: &RustNames) -> Result<String, String> {
         Type::Float64 => Ok("f64".to_owned()),
         Type::String => Ok("String".to_owned()),
         Type::Buffer => Ok("CalcitBuffer".to_owned()),
+        Type::FfiResource => Ok("CalcitFfiResource".to_owned()),
         Type::ReadableByteStream => {
             Err("ReadableByteStream is only supported by the Component WIT backend".to_owned())
         }
@@ -501,6 +676,11 @@ fn render_type(type_ir: &Type, names: &RustNames) -> Result<String, String> {
                 ))
             }
         }
+        Type::Union { id } => names
+            .types
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("missing Rust name for declaration {id}")),
         Type::TypeParameter { name } => Ok(upper_name(name)),
     }
 }
@@ -764,6 +944,71 @@ impl<T: CalcitEdnCodec, E: CalcitEdnCodec> CalcitEdnCodec for Result<T, E> {
             Ok(value) => cirru_edn::Edn::typed_enum("Result", "ok", vec![value.encode_edn()]),
             Err(error) => cirru_edn::Edn::typed_enum("Result", "err", vec![error.encode_edn()]),
         }
+    }
+}
+
+"#;
+
+const RESOURCE_CODEC_PRELUDE: &str = r#"/// Opaque native resource-v1 handle transported as `CalcitFfiResourceV1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CalcitFfiResource {
+    pub handle: u64,
+    pub generation: u64,
+}
+
+impl CalcitEdnCodec for CalcitFfiResource {
+    fn decode_edn(value: cirru_edn::Edn, path: &str) -> Result<Self, String> {
+        let cirru_edn::Edn::Struct(record) = value else {
+            return Err(calcit_kind_error(path, calcit_native_ffi::RESOURCE_TOKEN_STRUCT, &value));
+        };
+        if record.name.as_ref() != calcit_native_ffi::RESOURCE_TOKEN_STRUCT {
+            return Err(format!(
+                "{path}: expected struct {}, got {}",
+                calcit_native_ffi::RESOURCE_TOKEN_STRUCT,
+                record.name
+            ));
+        }
+        if record.pairs.len() != 1 || !record.pairs[0].0.matches(calcit_native_ffi::RESOURCE_TOKEN_FIELD) {
+            return Err(format!(
+                "{path}: {} must contain exactly one :{} field",
+                calcit_native_ffi::RESOURCE_TOKEN_STRUCT,
+                calcit_native_ffi::RESOURCE_TOKEN_FIELD
+            ));
+        }
+        let cirru_edn::Edn::Buffer(bytes) = &record.pairs[0].1 else {
+            return Err(format!(
+                "{path}: {} :{} must be a buffer",
+                calcit_native_ffi::RESOURCE_TOKEN_STRUCT,
+                calcit_native_ffi::RESOURCE_TOKEN_FIELD
+            ));
+        };
+        if bytes.len() != calcit_native_ffi::RESOURCE_TOKEN_BYTES {
+            return Err(format!(
+                "{path}: {} :{} must contain {} bytes, got {}",
+                calcit_native_ffi::RESOURCE_TOKEN_STRUCT,
+                calcit_native_ffi::RESOURCE_TOKEN_FIELD,
+                calcit_native_ffi::RESOURCE_TOKEN_BYTES,
+                bytes.len()
+            ));
+        }
+        let handle = u64::from_le_bytes(bytes[0..8].try_into().expect("8 handle bytes"));
+        let generation = u64::from_le_bytes(bytes[8..16].try_into().expect("8 generation bytes"));
+        if handle == 0 || generation == 0 {
+            return Err(format!(
+                "{path}: {} requires non-zero handle and generation",
+                calcit_native_ffi::RESOURCE_TOKEN_STRUCT
+            ));
+        }
+        Ok(Self { handle, generation })
+    }
+
+    fn encode_edn(self) -> cirru_edn::Edn {
+        let mut token = Vec::with_capacity(calcit_native_ffi::RESOURCE_TOKEN_BYTES);
+        token.extend_from_slice(&self.handle.to_le_bytes());
+        token.extend_from_slice(&self.generation.to_le_bytes());
+        let mut record = cirru_edn::EdnStructView::new(calcit_native_ffi::RESOURCE_TOKEN_STRUCT);
+        record.insert(calcit_native_ffi::RESOURCE_TOKEN_FIELD, cirru_edn::Edn::Buffer(token));
+        cirru_edn::Edn::Struct(record)
     }
 }
 

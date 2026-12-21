@@ -5,8 +5,8 @@ use calcit_bindgen::{
     CALCIT_BINDINGS_FILE, CheckIssueKind, Declaration, Definition, DefinitionStatus, Document,
     EnumVariant, FunctionSignature, GenerationBackend, INTERFACE_FILE, Lowering, MANIFEST_FILE,
     Manifest, Parameter, RUST_BINDINGS_FILE, StructField, TYPESCRIPT_BINDINGS_FILE, Type,
-    WIT_BINDINGS_FILE, check_directory, generate_directory, generate_directory_with_backends,
-    load_document,
+    WIT_BINDINGS_FILE, check_directory, check_directory_with_backends, generate_directory,
+    generate_directory_with_backends, load_document,
 };
 
 fn document() -> Document {
@@ -621,4 +621,176 @@ fn cli_backend_selection_is_manifest_scoped() {
     )
     .expect("parse selected manifest");
     assert_eq!(manifest.backends, vec![GenerationBackend::Rust]);
+}
+
+fn native_v4_regex_document() -> Document {
+    let lowering = |symbol: &str| Lowering {
+        backend: Some("native".to_owned()),
+        target: None,
+        kind: Some("dylib-method".to_owned()),
+        symbol: Some(symbol.to_owned()),
+        invoke: Some("sync".to_owned()),
+        transport: Some("edn-buffer-v1".to_owned()),
+        raw: String::new(),
+    };
+    let regex_ref = Type::Struct {
+        id: "demo.regex/Regex".to_owned(),
+        arguments: vec![],
+    };
+    Document {
+        version: 4,
+        package: "demo.regex".to_owned(),
+        package_version: "0.1.0".to_owned(),
+        declarations: vec![
+            Declaration::Struct {
+                id: "demo.regex/Regex".to_owned(),
+                namespace: "demo.regex".to_owned(),
+                name: "Regex".to_owned(),
+                type_parameters: vec![],
+                fields: vec![
+                    StructField {
+                        name: "handle".to_owned(),
+                        type_ir: Type::FfiResource,
+                    },
+                    StructField {
+                        name: "source".to_owned(),
+                        type_ir: Type::String,
+                    },
+                ],
+            },
+            Declaration::Union {
+                id: "demo.regex/Pattern".to_owned(),
+                namespace: "demo.regex".to_owned(),
+                name: "Pattern".to_owned(),
+                members: vec![Type::String, regex_ref.clone()],
+            },
+        ],
+        definitions: vec![
+            Definition {
+                id: "demo.regex/compile-regex".to_owned(),
+                namespace: "demo.regex".to_owned(),
+                name: "compile-regex".to_owned(),
+                doc: String::new(),
+                logical_schema: String::new(),
+                signature: Some(FunctionSignature {
+                    parameters: vec![Parameter {
+                        position: 0,
+                        type_ir: Type::String,
+                    }],
+                    result: Type::Result {
+                        ok: Box::new(regex_ref),
+                        error: Box::new(Type::String),
+                    },
+                }),
+                lowering: lowering("compile_regex"),
+                status: DefinitionStatus::Supported,
+                diagnostic_codes: vec![],
+            },
+            Definition {
+                id: "demo.regex/is-match".to_owned(),
+                namespace: "demo.regex".to_owned(),
+                name: "is-match".to_owned(),
+                doc: String::new(),
+                logical_schema: String::new(),
+                signature: Some(FunctionSignature {
+                    parameters: vec![
+                        Parameter {
+                            position: 0,
+                            type_ir: Type::Union {
+                                id: "demo.regex/Pattern".to_owned(),
+                            },
+                        },
+                        Parameter {
+                            position: 1,
+                            type_ir: Type::String,
+                        },
+                    ],
+                    result: Type::Bool,
+                }),
+                lowering: lowering("is_match"),
+                status: DefinitionStatus::Supported,
+                diagnostic_codes: vec![],
+            },
+        ],
+    }
+}
+
+#[test]
+fn native_v4_union_and_ffi_resource_generation_respects_backend_boundaries() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let doc = native_v4_regex_document();
+
+    // Rust + Calcit backends succeed for Union + FfiResource and pass read-only check.
+    let native_out = root.path().join("native-out");
+    let backends = [GenerationBackend::Rust, GenerationBackend::Calcit];
+    generate_directory_with_backends(&doc, &native_out, &backends)
+        .expect("generate Rust + Calcit bindings for v4 Union + FfiResource");
+    let rust = fs::read_to_string(native_out.join(RUST_BINDINGS_FILE)).expect("read Rust bindings");
+    assert!(rust.contains("pub struct CalcitFfiResource"));
+    assert!(rust.contains("calcit_native_ffi::RESOURCE_TOKEN_STRUCT"));
+    assert!(rust.contains("pub struct DemoRegexRegex"));
+    assert!(rust.contains("pub handle: CalcitFfiResource,"));
+    assert!(rust.contains("pub enum DemoRegexPattern"));
+    assert!(rust.contains("String(String),"));
+    assert!(rust.contains("DemoRegexRegex(DemoRegexRegex),"));
+    let calcit =
+        fs::read_to_string(native_out.join(CALCIT_BINDINGS_FILE)).expect("read Calcit bindings");
+    assert!(calcit.contains("'demo.regex/Pattern"));
+    assert!(calcit.contains("(:: 'Result 'demo.regex/Regex 'String)"));
+    let check = check_directory_with_backends(&doc, &native_out, &backends)
+        .expect("check Rust + Calcit bindings");
+    assert!(check.current, "unexpected check issues: {:?}", check.issues);
+
+    // TypeScript rejects FfiResource with a precise path.
+    let ts_out = root.path().join("ts-out");
+    let ts_err = generate_directory_with_backends(&doc, &ts_out, &[GenerationBackend::TypeScript])
+        .unwrap_err();
+    assert!(
+        ts_err.contains("declarations.demo.regex/Regex.fields[0].type")
+            && ts_err.contains("FfiResource"),
+        "unexpected TypeScript error: {ts_err}"
+    );
+
+    // WIT rejects Union declarations with a precise path.
+    let wit_out = root.path().join("wit-out");
+    let wit_err =
+        generate_directory_with_backends(&doc, &wit_out, &[GenerationBackend::Wit]).unwrap_err();
+    assert!(
+        wit_err.contains("declarations.demo.regex/Pattern") && wit_err.contains("union"),
+        "unexpected WIT error: {wit_err}"
+    );
+
+    // Value-only v4 union succeeds in Rust, Calcit, and TypeScript, while WIT still rejects it.
+    let mut value_union = document();
+    value_union.version = 4;
+    value_union.declarations.push(Declaration::Union {
+        id: "demo/TextOrNum".to_owned(),
+        namespace: "demo".to_owned(),
+        name: "TextOrNum".to_owned(),
+        members: vec![Type::String, Type::Number],
+    });
+    value_union.definitions[0]
+        .signature
+        .as_mut()
+        .unwrap()
+        .result = Type::Union {
+        id: "demo/TextOrNum".to_owned(),
+    };
+    let union_out = root.path().join("union-out");
+    generate_directory_with_backends(
+        &value_union,
+        &union_out,
+        &[
+            GenerationBackend::Rust,
+            GenerationBackend::Calcit,
+            GenerationBackend::TypeScript,
+        ],
+    )
+    .expect("generate Rust + Calcit + TypeScript for value-only v4 union");
+    let ts = fs::read_to_string(union_out.join(TYPESCRIPT_BINDINGS_FILE))
+        .expect("read TypeScript bindings");
+    assert!(
+        ts.contains("export type DemoTextOrNum =\n  string\n  | number\n;\n"),
+        "unexpected TypeScript output:\n{ts}"
+    );
 }

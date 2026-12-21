@@ -217,7 +217,7 @@ fn validate_export_envelope(envelope: &ExportEnvelope) -> Result<(), String> {
         4 => FFI_INTERFACE_IR_V4_SCHEMA_ID,
         version => {
             return Err(format!(
-                "unsupported Interface IR version {version}; calcit-bindgen supports v2, v3, and the v4 value-type subset"
+                "unsupported Interface IR version {version}; calcit-bindgen supports v2, v3, and v4"
             ));
         }
     };
@@ -419,7 +419,7 @@ fn validate_export_summary(
 pub fn validate_document(document: &Document) -> Result<(), String> {
     if !matches!(document.version, 2..=4) {
         return Err(format!(
-            "unsupported Interface IR version {}; calcit-bindgen supports v2, v3, and the v4 value-type subset",
+            "unsupported Interface IR version {}; calcit-bindgen supports v2, v3, and v4",
             document.version
         ));
     }
@@ -445,6 +445,7 @@ pub fn validate_document(document: &Document) -> Result<(), String> {
     }
 
     let allow_numeric_refinements = document.version >= 3;
+    let allow_v4_native_extensions = document.version >= 4;
     for declaration in &document.declarations {
         let parameters = declaration
             .type_parameters()
@@ -466,6 +467,7 @@ pub fn validate_document(document: &Document) -> Result<(), String> {
                         &parameters,
                         true,
                         allow_numeric_refinements,
+                        allow_v4_native_extensions,
                     )?;
                 }
             }
@@ -478,8 +480,38 @@ pub fn validate_document(document: &Document) -> Result<(), String> {
                             &parameters,
                             true,
                             allow_numeric_refinements,
+                            allow_v4_native_extensions,
                         )?;
                     }
+                }
+            }
+            Declaration::Union { id, members, .. } => {
+                if !allow_v4_native_extensions {
+                    return Err(format!(
+                        "{id}: union declarations require Native Interface IR v4"
+                    ));
+                }
+                if members.len() < 2 {
+                    return Err(format!(
+                        "{id}: union declaration must declare at least 2 members, got {}",
+                        members.len()
+                    ));
+                }
+                let none = BTreeSet::new();
+                for (index, member) in members.iter().enumerate() {
+                    if members[..index].contains(member) {
+                        return Err(format!(
+                            "{id}: union declaration repeats an identical member type at index {index}"
+                        ));
+                    }
+                    validate_type(
+                        member,
+                        &declarations,
+                        &none,
+                        false,
+                        allow_numeric_refinements,
+                        allow_v4_native_extensions,
+                    )?;
                 }
             }
         }
@@ -514,6 +546,7 @@ pub fn validate_document(document: &Document) -> Result<(), String> {
                         &none,
                         false,
                         allow_numeric_refinements,
+                        allow_v4_native_extensions,
                     )?;
                 }
                 validate_type(
@@ -522,6 +555,7 @@ pub fn validate_document(document: &Document) -> Result<(), String> {
                     &none,
                     false,
                     allow_numeric_refinements,
+                    allow_v4_native_extensions,
                 )?;
             }
             (DefinitionStatus::Unsupported, Some(_)) | (DefinitionStatus::Unsupported, None) => {}
@@ -566,7 +600,14 @@ pub fn validate_component_document(document: &ComponentDocument) -> Result<(), S
         match declaration {
             Declaration::Struct { fields, .. } => {
                 for field in fields {
-                    validate_type(&field.type_ir, &declarations, &parameters, true, true)?;
+                    validate_type(
+                        &field.type_ir,
+                        &declarations,
+                        &parameters,
+                        true,
+                        true,
+                        false,
+                    )?;
                     if type_contains_readable_byte_stream(&field.type_ir) {
                         return Err(format!(
                             "{}.fields.{}: ReadableByteStream cannot appear in a Component declaration",
@@ -579,7 +620,7 @@ pub fn validate_component_document(document: &ComponentDocument) -> Result<(), S
             Declaration::Enum { variants, .. } => {
                 for variant in variants {
                     for (index, item) in variant.payload.iter().enumerate() {
-                        validate_type(item, &declarations, &parameters, true, true)?;
+                        validate_type(item, &declarations, &parameters, true, true, false)?;
                         if type_contains_readable_byte_stream(item) {
                             return Err(format!(
                                 "{}.variants.{}.payload[{}]: ReadableByteStream cannot appear in a Component declaration",
@@ -590,6 +631,11 @@ pub fn validate_component_document(document: &ComponentDocument) -> Result<(), S
                         }
                     }
                 }
+            }
+            Declaration::Union { id, .. } => {
+                return Err(format!(
+                    "{id}: union declarations are only supported in Native Interface IR v4"
+                ));
             }
         }
     }
@@ -675,7 +721,7 @@ pub fn validate_component_document(document: &ComponentDocument) -> Result<(), S
                             definition.id
                         ));
                     }
-                    validate_type(&parameter.type_ir, &declarations, &none, false, true)?;
+                    validate_type(&parameter.type_ir, &declarations, &none, false, true, false)?;
                     if type_contains_readable_byte_stream(&parameter.type_ir) {
                         if !matches!(parameter.type_ir, Type::ReadableByteStream) {
                             return Err(format!(
@@ -694,7 +740,7 @@ pub fn validate_component_document(document: &ComponentDocument) -> Result<(), S
                         }
                     }
                 }
-                validate_type(&signature.result, &declarations, &none, false, true)?;
+                validate_type(&signature.result, &declarations, &none, false, true, false)?;
                 if type_contains_readable_byte_stream(&signature.result) {
                     return Err(format!(
                         "{}.signature.result: ReadableByteStream cannot escape the scoped consumer",
@@ -733,6 +779,8 @@ fn type_contains_readable_byte_stream(type_ir: &Type) -> bool {
         | Type::Float64
         | Type::String
         | Type::Buffer
+        | Type::FfiResource
+        | Type::Union { .. }
         | Type::TypeParameter { .. } => false,
     }
 }
@@ -743,6 +791,7 @@ fn validate_type(
     parameters: &BTreeSet<String>,
     allow_parameter: bool,
     allow_numeric_refinements: bool,
+    allow_v4_native_extensions: bool,
 ) -> Result<(), String> {
     match type_ir {
         Type::Unit
@@ -751,6 +800,8 @@ fn validate_type(
         | Type::String
         | Type::Buffer
         | Type::ReadableByteStream => Ok(()),
+        Type::FfiResource if allow_v4_native_extensions => Ok(()),
+        Type::FfiResource => Err("FfiResource requires Native Interface IR v4".to_owned()),
         Type::Int8
         | Type::Uint8
         | Type::Int16
@@ -784,6 +835,7 @@ fn validate_type(
             parameters,
             allow_parameter,
             allow_numeric_refinements,
+            allow_v4_native_extensions,
         ),
         Type::Result { ok, error } => {
             validate_type(
@@ -792,6 +844,7 @@ fn validate_type(
                 parameters,
                 allow_parameter,
                 allow_numeric_refinements,
+                allow_v4_native_extensions,
             )?;
             validate_type(
                 error,
@@ -799,6 +852,7 @@ fn validate_type(
                 parameters,
                 allow_parameter,
                 allow_numeric_refinements,
+                allow_v4_native_extensions,
             )
         }
         Type::Struct { id, arguments } | Type::Enum { id, arguments } => {
@@ -830,7 +884,23 @@ fn validate_type(
                     parameters,
                     allow_parameter,
                     allow_numeric_refinements,
+                    allow_v4_native_extensions,
                 )?;
+            }
+            Ok(())
+        }
+        Type::Union { id } => {
+            if !allow_v4_native_extensions {
+                return Err("union types require Native Interface IR v4".to_owned());
+            }
+            let declaration = declarations
+                .get(id.as_str())
+                .ok_or_else(|| format!("type references missing declaration {id}"))?;
+            if declaration.kind() != "union" {
+                return Err(format!(
+                    "type references {id} as union, but it is {}",
+                    declaration.kind()
+                ));
             }
             Ok(())
         }

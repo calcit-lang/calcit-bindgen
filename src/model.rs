@@ -131,12 +131,18 @@ pub enum Declaration {
         type_parameters: Vec<String>,
         variants: Vec<EnumVariant>,
     },
+    Union {
+        id: String,
+        namespace: String,
+        name: String,
+        members: Vec<Type>,
+    },
 }
 
 impl Declaration {
     pub fn id(&self) -> &str {
         match self {
-            Self::Struct { id, .. } | Self::Enum { id, .. } => id,
+            Self::Struct { id, .. } | Self::Enum { id, .. } | Self::Union { id, .. } => id,
         }
     }
 
@@ -144,6 +150,7 @@ impl Declaration {
         match self {
             Self::Struct { .. } => "struct",
             Self::Enum { .. } => "enum",
+            Self::Union { .. } => "union",
         }
     }
 
@@ -155,6 +162,7 @@ impl Declaration {
             | Self::Enum {
                 type_parameters, ..
             } => type_parameters,
+            Self::Union { .. } => &[],
         }
     }
 }
@@ -228,12 +236,14 @@ pub enum Type {
     Float64,
     String,
     Buffer,
+    FfiResource,
     ReadableByteStream,
     List { item: Box<Type> },
     Option { item: Box<Type> },
     Result { ok: Box<Type>, error: Box<Type> },
     Struct { id: String, arguments: Vec<Type> },
     Enum { id: String, arguments: Vec<Type> },
+    Union { id: String },
     TypeParameter { name: String },
 }
 
