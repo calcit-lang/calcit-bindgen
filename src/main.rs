@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use calcit_bindgen::{
-    GenerationBackend, InterfaceContract, check_contract_directory, compare, compare_component,
-    generate_contract_directory, load_contract,
+    GenerationBackend, ImportWitOptions, ImportWitTarget, InterfaceContract,
+    check_contract_directory, compare, compare_component, generate_contract_directory,
+    import_wit_to_directory, load_contract,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -52,6 +53,23 @@ enum Command {
         /// Select the same backend set recorded by the generated manifest.
         #[arg(long = "backend", value_enum)]
         backends: Vec<BackendArg>,
+    },
+    /// Generate typed Calcit bindings directly from an external WIT package.
+    ImportWit {
+        /// Path to a `.wit` file or WIT package directory.
+        wit_path: PathBuf,
+        /// Target WIT interface `<namespace>:<package>/<interface>[@<version>]` (mutually exclusive with `--world`).
+        #[arg(long, conflicts_with = "world")]
+        interface: Option<String>,
+        /// Target WIT world name (mutually exclusive with `--interface`).
+        #[arg(long, conflicts_with = "interface")]
+        world: Option<String>,
+        /// Target Calcit namespace (for example `app.wit.store`).
+        #[arg(long)]
+        ns: String,
+        /// Output directory where `bindings.cirru` will be written.
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -180,6 +198,41 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 return Err("generated artifacts are not current".to_owned());
             }
+        }
+        Command::ImportWit {
+            wit_path,
+            interface,
+            world,
+            ns,
+            out,
+        } => {
+            let target = match (interface, world) {
+                (Some(iface), None) => ImportWitTarget::Interface(iface),
+                (None, Some(world_name)) => ImportWitTarget::World(world_name),
+                (None, None) => {
+                    return Err(
+                        "either --interface <ns:pkg/iface[@ver]> or --world <world> must be specified"
+                            .to_owned(),
+                    );
+                }
+                (Some(_), Some(_)) => {
+                    return Err("--interface and --world are mutually exclusive".to_owned());
+                }
+            };
+            let result = import_wit_to_directory(
+                wit_path,
+                &ImportWitOptions {
+                    target,
+                    namespace: ns,
+                },
+                out,
+            )?;
+            println!(
+                "generated Calcit WIT bindings in {} ({} type(s), {} import(s))",
+                result.output_path.display(),
+                result.type_count,
+                result.import_count
+            );
         }
     }
     Ok(())
