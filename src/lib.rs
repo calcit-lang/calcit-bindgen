@@ -14,6 +14,7 @@ mod rust;
 mod typescript;
 mod validate;
 mod wit;
+mod wit_import;
 
 #[cfg(feature = "wasmtime-db")]
 pub mod wasmtime_db;
@@ -45,3 +46,7 @@ pub use model::{
     InterfaceContract, Lowering, Parameter, StructField, Type,
 };
 pub use validate::{load_contract, load_document, validate_component_document, validate_document};
+pub use wit_import::{
+    IMPORT_WIT_OUTPUT_FILE, ImportWitOptions, ImportWitResult, ImportWitTarget, RenderedWitImport,
+    import_wit_to_directory, render_calcit_from_wit_path, render_calcit_from_wit_str,
+};
